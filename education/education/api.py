@@ -8,7 +8,8 @@ import frappe
 from frappe import _
 from frappe.email.doctype.email_group.email_group import add_subscribers
 from frappe.model.mapper import get_mapped_doc
-from frappe.utils import cstr, flt, getdate
+from frappe.utils import cstr, flt, getdate, today
+from frappe.utils.dateutils import get_dates_from_timegrain
 
 
 def get_course(program):
@@ -97,7 +98,6 @@ def mark_attendance(
 	:param student_group: Student Group.
 	:param date: Date.
 	"""
-
 	if student_group:
 		academic_year = frappe.db.get_value("Student Group", student_group, "academic_year")
 		if academic_year:
@@ -136,7 +136,7 @@ def make_attendance_records(
 	:param student: Student.
 	:param student_name: Student Name.
 	:param course_schedule: Course Schedule.
-	:param status: Status (Present/Absent)
+	:param status: Status (Present/Absent/Leave).
 	"""
 	student_attendance = frappe.get_doc(
 		{
@@ -235,7 +235,7 @@ def get_fee_schedule(program, student_category=None):
 	"""
 	fs = frappe.get_all(
 		"Program Fee",
-		fields=["academic_term", "fee_structure", "due_date", "amount"],
+		fields=["academic_term", "fee_schedule", "due_date", "amount"],
 		filters={"parent": program, "student_category": student_category},
 		order_by="idx",
 	)
@@ -470,18 +470,25 @@ def update_email_group(doctype, name):
 
 @frappe.whitelist()
 def get_current_enrollment(student, academic_year=None):
-	current_academic_year = academic_year or frappe.defaults.get_defaults().academic_year
+	# If academic_year is not passed, use today's date
+	compare_date = getdate(academic_year) if academic_year else getdate(today())
+
 	program_enrollment_list = frappe.db.sql(
 		"""
-		select
-			name as program_enrollment, student_name, program, student_batch_name as student_batch,
-			student_category, academic_term, academic_year
-		from
-			`tabProgram Enrollment`
-		where
-			student = %s and academic_year = %s
-		order by creation""",
-		(student, current_academic_year),
+		SELECT
+			pe.name AS program_enrollment, pe.student_name, pe.program, pe.student_batch_name AS student_batch,
+			pe.student_category, pe.academic_term, pe.academic_year
+		FROM
+			`tabProgram Enrollment` pe
+		JOIN
+			`tabAcademic Year` ay ON pe.academic_year = ay.name
+		WHERE
+			pe.student = %s
+			AND ay.year_end_date >= %s
+		ORDER BY
+			pe.creation
+		""",
+		(student, compare_date),
 		as_dict=1,
 	)
 
@@ -495,4 +502,265 @@ def get_current_enrollment(student, academic_year=None):
 def get_instructors(student_group):
 	return frappe.get_all(
 		"Student Group Instructor", {"parent": student_group}, pluck="instructor"
+	)
+
+
+@frappe.whitelist()
+def get_user_info():
+	if frappe.session.user == "Guest":
+		frappe.throw("Authentication failed", exc=frappe.AuthenticationError)
+
+	current_user = frappe.db.get_list(
+		"User",
+		fields=["name", "email", "enabled", "user_image", "full_name", "user_type"],
+		filters={"name": frappe.session.user},
+	)[0]
+	current_user["session_user"] = True
+	return current_user
+
+
+@frappe.whitelist()
+def get_student_info():
+	email = frappe.session.user
+	if email == "Administrator":
+		return
+	student_info = frappe.db.get_list(
+		"Student",
+		fields=["*"],
+		filters={"user": email},
+	)[0]
+
+	current_program = get_current_enrollment(student_info.name)
+	if current_program:
+		student_groups = get_student_groups(student_info.name, current_program.program)
+		student_info["student_groups"] = student_groups
+		student_info["current_program"] = current_program
+	return student_info
+
+
+@frappe.whitelist()
+def get_student_programs(student):
+	# student = 'EDU-STU-2023-00043'
+	programs = frappe.db.get_list(
+		"Program Enrollment",
+		fields=["program", "name"],
+		filters={"docstatus": 1, "student": student},
+	)
+	return programs
+
+
+def get_student_groups(student, program_name):
+	# student = 'EDU-STU-2023-00043'
+
+	student_group = frappe.qb.DocType("Student Group")
+	student_group_students = frappe.qb.DocType("Student Group Student")
+
+	student_group_query = (
+		frappe.qb.from_(student_group)
+		.inner_join(student_group_students)
+		.on(student_group.name == student_group_students.parent)
+		.select((student_group_students.parent).as_("label"))
+		.where(student_group_students.student == student)
+		.where(student_group.program == program_name)
+		.run(as_dict=1)
+	)
+
+	return student_group_query
+
+
+@frappe.whitelist()
+def get_course_list_based_on_program(program_name):
+	program = frappe.get_doc("Program", program_name)
+
+	course_list = []
+
+	for course in program.courses:
+		course_list.append(course.course)
+	return course_list
+
+
+@frappe.whitelist()
+def get_course_schedule_for_student(program_name, student_groups):
+	student_groups = [sg.get("label") for sg in student_groups]
+
+	schedule = frappe.db.get_list(
+		"Course Schedule",
+		fields=[
+			"schedule_date",
+			"room",
+			"class_schedule_color",
+			"course",
+			"from_time",
+			"to_time",
+			"instructor",
+			"title",
+			"name",
+		],
+		filters={"program": program_name, "student_group": ["in", student_groups]},
+		order_by="schedule_date asc",
+	)
+	return schedule
+
+
+@frappe.whitelist()
+def apply_leave(leave_data, program_name):
+	attendance_based_on_course_schedule = frappe.db.get_single_value(
+		"Education Settings", "attendance_based_on_course_schedule"
+	)
+	if attendance_based_on_course_schedule:
+		apply_leave_based_on_course_schedule(leave_data, program_name)
+	else:
+		apply_leave_based_on_student_group(leave_data, program_name)
+
+
+def apply_leave_based_on_course_schedule(leave_data, program_name):
+	course_schedule_in_leave_period = frappe.db.get_list(
+		"Course Schedule",
+		fields=["name", "schedule_date"],
+		filters={
+			"program": program_name,
+			"schedule_date": [
+				"between",
+				[leave_data.get("from_date"), leave_data.get("to_date")],
+			],
+		},
+		order_by="schedule_date asc",
+	)
+	if not course_schedule_in_leave_period:
+		frappe.throw(_("No classes found in the leave period"))
+	for course_schedule in course_schedule_in_leave_period:
+		# check if attendance record does not exist for the student on the course schedule
+		if not frappe.db.exists(
+			"Student Attendance",
+			{"course_schedule": course_schedule.get("name"), "docstatus": 1},
+		):
+			make_attendance_records(
+				leave_data.get("student"),
+				leave_data.get("student_name"),
+				"Leave",
+				course_schedule.get("name"),
+				None,
+				course_schedule.get("schedule_date"),
+			)
+
+
+def apply_leave_based_on_student_group(leave_data, program_name):
+	student_groups = get_student_groups(leave_data.get("student"), program_name)
+	leave_dates = get_dates_from_timegrain(
+		leave_data.get("from_date"), leave_data.get("to_date")
+	)
+	for student_group in student_groups:
+		for leave_date in leave_dates:
+			make_attendance_records(
+				leave_data.get("student"),
+				leave_data.get("student_name"),
+				"Leave",
+				None,
+				student_group.get("label"),
+				leave_date,
+			)
+
+
+@frappe.whitelist()
+def get_student_invoices(student):
+	student_sales_invoices = []
+
+	sales_invoice_list = frappe.db.get_list(
+		"Sales Invoice",
+		filters={
+			"student": student,
+			"status": ["in", ["Paid", "Unpaid", "Overdue", "Partly Paid"]],
+			"docstatus": 1,
+		},
+		fields=[
+			"name",
+			"status",
+			"student",
+			"due_date",
+			"fee_schedule",
+			"outstanding_amount",
+			"currency",
+			"grand_total",
+		],
+		order_by="status desc",
+	)
+
+	for si in sales_invoice_list:
+		student_program_invoice_status = {}
+		student_program_invoice_status["status"] = si.status
+		student_program_invoice_status["program"] = get_program_from_fee_schedule(
+			si.fee_schedule
+		)
+		symbol = get_currency_symbol(si.get("currency", "INR"))
+		student_program_invoice_status["amount"] = symbol + " " + str(si.outstanding_amount)
+		student_program_invoice_status["invoice"] = si.name
+		if si.status == "Paid":
+			student_program_invoice_status["amount"] = symbol + " " + str(si.grand_total)
+			student_program_invoice_status[
+				"payment_date"
+			] = get_posting_date_from_payment_entry_against_sales_invoice(si.name)
+			student_program_invoice_status["due_date"] = "-"
+		else:
+			student_program_invoice_status["due_date"] = si.due_date
+			student_program_invoice_status["payment_date"] = "-"
+
+		student_sales_invoices.append(student_program_invoice_status)
+
+	print_format = get_fees_print_format() or "Standard"
+
+	return {"invoices": student_sales_invoices, "print_format": print_format}
+
+
+def get_currency_symbol(currency):
+	return frappe.db.get_value("Currency", currency, "symbol") or currency
+
+
+def get_posting_date_from_payment_entry_against_sales_invoice(sales_invoice):
+	payment_entry = frappe.qb.DocType("Payment Entry")
+	payment_entry_reference = frappe.qb.DocType("Payment Entry Reference")
+
+	q = (
+		frappe.qb.from_(payment_entry)
+		.inner_join(payment_entry_reference)
+		.on(payment_entry.name == payment_entry_reference.parent)
+		.select(payment_entry.posting_date)
+		.where(payment_entry_reference.reference_name == sales_invoice)
+	).run(as_dict=1)
+
+	if len(q) > 0:
+		payment_date = q[0].get("posting_date")
+		return payment_date
+
+
+def get_fees_print_format():
+	return frappe.db.get_value(
+		"Property Setter",
+		dict(property="default_print_format", doc_type="Sales Invoice"),
+		"value",
+	)
+
+
+def get_program_from_fee_schedule(fee_schedule):
+
+	program = frappe.db.get_value(
+		"Fee Schedule", filters={"name": fee_schedule}, fieldname=["program"]
+	)
+	return program
+
+
+@frappe.whitelist()
+def get_school_abbr_logo():
+	abbr = frappe.db.get_single_value(
+		"Education Settings", "school_college_name_abbreviation"
+	)
+	logo = frappe.db.get_single_value("Education Settings", "school_college_logo")
+	return {"name": abbr, "logo": logo}
+
+
+@frappe.whitelist()
+def get_student_attendance(student, student_group):
+	return frappe.db.get_list(
+		"Student Attendance",
+		filters={"student": student, "student_group": student_group, "docstatus": 1},
+		fields=["date", "status", "name"],
 	)
